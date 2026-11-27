@@ -12,7 +12,7 @@ The project focuses on practical **ML Engineering / MLOps**, rather than only mo
 
 | Resource | Link |
 |---|---|
-| 🌐 Production API | https://customer-churn-api-latest.onrender.com |
+| 🌐 Production API | https://customer-churn-api-latest.onrender.com/docs |
 | 📚 Swagger UI | https://customer-churn-api-latest.onrender.com/docs |
 | ❤️ Health Check | https://customer-churn-api-latest.onrender.com/health |
 | 🐳 Docker Hub | https://hub.docker.com/r/captainlevi441/customer-churn-api |
