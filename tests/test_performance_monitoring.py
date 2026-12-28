@@ -12,10 +12,11 @@ from src.performance_monitoring import (
 
 def create_prediction_log(path, predictions):
     with open(path, "w", encoding="utf-8") as file:
-        for prediction, probability in predictions:
+        for i, (prediction, probability) in enumerate(predictions):
             file.write(
                 json.dumps(
                     {
+                        "prediction_id": f"00{i}",
                         "timestamp": "2026-09-08T00:00:00",
                         "prediction": prediction,
                         "churn_probability": probability,
@@ -40,7 +41,7 @@ def test_evaluate_performance(tmp_path):
     )
 
     pd.DataFrame(
-        {"churn": ["Yes", "No", "Yes", "No"]}
+        {"prediction_id": ["003", "002", "001", "000"], "churn": ["No", "Yes", "No", "Yes"]}
     ).to_csv(labels_path, index=False)
 
     result = evaluate_performance(
@@ -63,7 +64,7 @@ def test_invalid_ground_truth_value_fails(tmp_path):
         [(1, 0.9)],
     )
 
-    pd.DataFrame({"churn": ["MAYBE"]}).to_csv(
+    pd.DataFrame({"prediction_id": ["000"], "churn": ["MAYBE"]}).to_csv(
         labels_path,
         index=False,
     )
@@ -152,7 +153,7 @@ def test_performance_monitoring_writes_report(tmp_path):
     )
 
     pd.DataFrame(
-        {"churn": ["Yes", "No", "Yes", "No"]}
+        {"prediction_id": ["003", "002", "001", "000"], "churn": ["No", "Yes", "No", "Yes"]}
     ).to_csv(labels_path, index=False)
 
     baseline = {
@@ -187,3 +188,31 @@ def test_performance_monitoring_writes_report(tmp_path):
 
     assert saved["rows_evaluated"] == 4
     assert "f1" in saved["metrics"]
+
+
+@pytest.mark.parametrize("ids", [None, ["000","000"], ["000",""], ["000","002"]])
+def test_reject_invalid_prediction_ids(tmp_path, ids):
+    scores, labels = tmp_path / "scores", tmp_path / "labels"
+    create_prediction_log(scores, [(1, .9), (0, .1)])
+    df = pd.DataFrame({"churn": ["Yes", "No"]})
+    if ids is not None:
+        df["prediction_id"] = ids
+    df.to_csv(labels, index=False)
+    with pytest.raises(ValueError, match="prediction_id"):
+        evaluate_performance(scores, labels)
+
+
+@pytest.mark.parametrize("versions", [("v1", "v2"), ("v2", "v2")])
+def test_monitoring_rejects_mixed_or_wrong_model(tmp_path, versions):
+    scores, labels = tmp_path / "scores", tmp_path / "labels.csv"
+    baseline = tmp_path / "baseline"
+    baseline.write_text(json.dumps({"model_version": "v1", "test_metrics": {}}))
+    labels.write_text("prediction_id,churn\na,Yes\nb,No\n")
+    rows = [
+        {"prediction_id": key, "model_version": version,
+         "prediction": i, "churn_probability": float(i)}
+        for i, (key, version) in enumerate(zip("ab", versions))
+    ]
+    scores.write_text("\n".join(map(json.dumps, rows)))
+    with pytest.raises(ValueError, match="model_version"):
+        run_performance_monitoring(scores, labels, baseline, tmp_path / "report")

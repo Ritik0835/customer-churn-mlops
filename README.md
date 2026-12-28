@@ -43,7 +43,7 @@ Threshold Tuning
    ↓
 Model Evaluation
    ↓
-MLflow Tracking + Model Registry
+MLflow experiment tracking
    ↓
 Quality Gate
    ↓
@@ -244,11 +244,7 @@ A failing quality gate causes the CI pipeline to fail rather than allowing the m
 
 The project includes automated tests for the main engineering components.
 
-Current test result:
-
-```text
-40 passed, 1 warning
-```
+Run `python -m pytest -q` after training. CI runs the model-independent tests first and the API tests against the newly trained pipeline.
 
 Coverage includes:
 
@@ -278,13 +274,9 @@ The training pipeline records:
 - Decision threshold
 - Final trained model artifacts
 
-The project also uses the MLflow Model Registry. The current champion model is:
+Training writes `models/metadata.json` with the model and dataset SHA-256 digests, Git revision when available, UTC training time, MLflow run ID, metrics and threshold. The API reports the digest of the loaded joblib file as `model_version`. Existing model files work without a metadata file.
 
-```text
-Registry: customer-churn-model
-Version: 1
-Alias: champion
-```
+Model Registry registration and champion alias changes are optional manual steps. CI packages the trained joblib file directly. It does not promote a registry version or fetch a champion alias.
 
 Local MLflow tracking uses SQLite and local artifact storage during development.
 
@@ -337,12 +329,15 @@ Example response shape:
 {
   "prediction": 1,
   "churn_probability": 0.7008,
-  "model_version": "1",
+  "model_version": "<64-character model SHA-256>",
+  "prediction_id": "<server-generated UUID>",
   "request_id": "..."
 }
 ```
 
-The exact prediction probability depends on the supplied customer data.
+Both training and the API accept 0–72 months of tenure. Only customers with zero tenure can omit TotalCharges. Phone and internet add-ons must match the corresponding service. Each training customer ID must be unique, with a known churn label.
+
+The API writes best-effort JSONL logs to `logs/predictions.jsonl` and rotates at 10 MiB with three backups for a single worker. Write failures are reported separately. Export records before rotation or redeployment if you need long-term monitoring.
 
 ---
 
@@ -435,7 +430,31 @@ PSI alert threshold    = 0.20
 
 If fewer than 50 predictions are available, monitoring reports `insufficient_data` instead of producing an unreliable drift result.
 
+Each monitored feature needs at least 50 valid current values. Missing columns, any invalid numeric values, missing rates of at least 10% and unusable numeric reference distributions produce a feature-level `data_quality_alert` with null PSI. Constant current features are flagged separately. Review per-feature statuses even when the job completes.
+
 ### Ground-truth performance monitoring
+
+Save the returned `prediction_id` with each customer outcome. The caller can reuse `request_id` for tracing. For evaluation, provide one JSONL prediction per label in the same observation window and a CSV with the following columns.
+
+```csv
+prediction_id,churn
+a101,Yes
+a102,No
+```
+
+Use real prediction IDs in place of the examples. Row order is irrelevant. IDs must be unique, nonblank and match exactly across both inputs. Include both classes for ROC-AUC. Older logs without prediction IDs require a verified mapping before use. Never infer identity from row position. The evaluator rejects mixed model versions and a baseline from another model.
+
+```python
+from pathlib import Path
+from src.performance_monitoring import run_performance_monitoring
+
+run_performance_monitoring(
+    Path("logs/predictions.jsonl"),
+    Path("labels.csv"),
+    Path("logs/training_metrics.json"),
+    Path("logs/performance_report.json"),
+)
+```
 
 `src/performance_monitoring.py` evaluates production predictions against actual churn labels and calculates:
 
@@ -522,13 +541,13 @@ Python 3.13
    ↓
 Install dependencies
    ↓
-Run pytest
+Run model-independent tests
    ↓
 Validate data
    ↓
 Train model
    ↓
-Run quality gate
+Run quality gate and test the fresh model
    ↓
 Build Docker image
    ↓
@@ -542,7 +561,7 @@ Test authenticated /predict
    ↓
 Docker Hub login (main only)
    ↓
-Build + push Docker image (main only)
+Tag and push the tested Docker image (main only)
 ```
 
 The Docker Hub credentials are supplied through GitHub Actions configuration rather than being stored in source code.
@@ -597,7 +616,8 @@ customer-churn-mlops/
 │   └── Telco-Customer-Churn.csv
 │
 ├── models/
-│   └── churn_pipeline.joblib
+│   ├── churn_pipeline.joblib
+│   └── metadata.json (generated)
 │
 ├── notebooks/
 │   └── 01_eda.ipynb
@@ -730,7 +750,6 @@ The API reads configuration from environment variables:
 | Variable | Default | Purpose |
 |---|---|---|
 | `API_KEY` | None | API authentication secret |
-| `MODEL_VERSION` | `1` | Model version returned by the API |
 | `RATE_LIMIT_REQUESTS` | `10` | Requests allowed per rate-limit window |
 | `RATE_LIMIT_WINDOW_SECONDS` | `60` | Rate-limit window in seconds |
 | `TRUSTED_PROXY_COUNT` | `0` | Reverse proxies trusted for `X-Forwarded-For` (`0` ignores the header) |

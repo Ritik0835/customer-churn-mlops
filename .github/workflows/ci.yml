@@ -28,9 +28,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
 
-      - name: Run tests
-        run: |
-          python -m pytest -q
+      - name: Run model-independent tests
+        run: python -m pytest -q --ignore=tests/test_api.py
 
       - name: Validate data
         run: |
@@ -44,6 +43,11 @@ jobs:
         run: |
           python src/quality_gate.py
 
+      - name: Verify freshly trained API and metadata
+        run: |
+          python -m pytest -q tests/test_api.py
+          python -c "import json, hashlib, pathlib; p=pathlib.Path('models'); assert json.loads((p/'metadata.json').read_text())['model_version'] == hashlib.sha256((p/'churn_pipeline.joblib').read_bytes()).hexdigest()"
+
       - name: Build Docker image
         run: |
           docker build -t customer-churn-api .
@@ -52,7 +56,8 @@ jobs:
         run: |
           docker run -d \
             --name customer-churn-api \
-            -p 8000:8000 \
+            -p 8000:10000 \
+            -e PORT=10000 \
             -e API_KEY=test-api-key \
             customer-churn-api
 
@@ -66,6 +71,14 @@ jobs:
           done
 
           curl -f http://localhost:8000/health
+
+          for i in {1..20}; do
+            if [ "$(docker inspect -f '{{.State.Health.Status}}' customer-churn-api)" = healthy ]; then
+              break
+            fi
+            sleep 2
+          done
+          test "$(docker inspect -f '{{.State.Health.Status}}' customer-churn-api)" = healthy
 
           echo "Testing unauthenticated /predict..."
           if curl -s -o /dev/null -w "%{http_code}" \
@@ -132,19 +145,14 @@ jobs:
           username: ${{ vars.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
-      - name: Set up Docker Buildx
+      - name: Publish the tested image
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build and push Docker image
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          push: true
-          tags: |
-            captainlevi441/customer-churn-api:latest
-            captainlevi441/customer-churn-api:${{ github.sha }}
+        run: |
+          image=captainlevi441/customer-churn-api
+          docker tag customer-churn-api "$image:$GITHUB_SHA"
+          docker tag customer-churn-api "$image:latest"
+          docker push "$image:$GITHUB_SHA"
+          docker push "$image:latest"
 
       - name: Stop Docker container
         if: always()

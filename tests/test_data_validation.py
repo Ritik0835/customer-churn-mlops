@@ -63,3 +63,25 @@ def test_too_many_totalcharges_invalid_values_fails(tmp_path):
         match="Too many invalid TotalCharges values",
     ):
         validate_dataset(invalid_path)
+
+@pytest.mark.parametrize("field,value", [
+    ("Churn", None), ("customerID", None), ("TotalCharges", "broken"),
+    ("MonthlyCharges", float("inf")), ("MultipleLines", "Yes"),
+    ("InternetService", "No"), ("TotalCharges", " "),
+])
+def test_bad_records_rejected(tmp_path, field, value):
+    df = pd.read_csv(DATA_PATH)
+    df.loc[0, field] = value
+    path = tmp_path / "bad.csv"
+    df.to_csv(path, index=False)
+    with pytest.raises(ValueError):
+        validate_dataset(path)
+
+
+def test_duplicate_customers_rejected(tmp_path):
+    df = pd.read_csv(DATA_PATH)
+    df.loc[1, "customerID"] = df.loc[0, "customerID"]
+    path = tmp_path / "duplicates.csv"
+    df.to_csv(path, index=False)
+    with pytest.raises(ValueError, match="unique"):
+        validate_dataset(path)

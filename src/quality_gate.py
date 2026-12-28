@@ -1,4 +1,5 @@
 import json
+import math
 from pathlib import Path
 
 
@@ -19,8 +20,17 @@ def run_quality_gate(metrics_path: Path) -> None:
 
     test_metrics = metrics["test_metrics"]
 
-    f1 = float(test_metrics["f1"])
-    roc_auc = float(test_metrics["roc_auc"])
+    for metric in ("f1", "roc_auc"):
+        value = test_metrics.get(metric)
+        if (
+            type(value) not in (int, float)
+            or not 0 <= value <= 1
+            or not math.isfinite(value)
+        ):
+            raise ValueError(f"Invalid or missing {metric}: {value!r}")
+
+    f1 = test_metrics["f1"]
+    roc_auc = test_metrics["roc_auc"]
 
     print("Running model quality gate...")
     print(f"F1 score: {f1:.4f} (minimum: {MIN_F1:.4f})")

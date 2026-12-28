@@ -143,3 +143,39 @@ def test_calculate_psi_all_values_below_reference_range():
     current = pd.Series([-50] * 200)
 
     assert calculate_psi(reference, current) > PSI_ALERT_THRESHOLD
+
+
+@pytest.mark.parametrize("value", [None, "bad", "inf"])
+def test_bad_feature_never_reports_normal(tmp_path, value):
+    reference, scores = tmp_path / "ref", tmp_path / "scores"
+    pd.DataFrame({"TotalCharges": range(50), "tenure": range(50)}).to_csv(reference, index=False)
+    row = {"prediction": 0, "churn_probability": .1, "TotalCharges": value, "tenure": 100}
+    scores.write_text((json.dumps(row) + "\n") * 50)
+    drift = run_monitoring(reference, scores, tmp_path / "report")["drift"]
+    assert drift["TotalCharges"]["status"] == "data_quality_alert"
+    assert drift["TotalCharges"]["psi"] is None
+    assert drift["Contract"]["reason"] == "missing_column"
+    assert drift["tenure"]["constant"]
+    assert drift["tenure"]["status"] == "alert"
+
+
+def test_empty_psi_input_is_undefined():
+    with pytest.raises(ValueError):
+        calculate_psi(pd.Series(range(50)), pd.Series([None] * 50))
+
+
+def test_numeric_constant_reference_is_not_normal():
+    with pytest.raises(ValueError):
+        calculate_psi(pd.Series([1] * 50), pd.Series([10] * 50))
+
+
+def test_feature_needs_enough_valid_values(tmp_path):
+    ref, logs = tmp_path / "ref", tmp_path / "logs"
+    pd.DataFrame({"TotalCharges": range(50)}).to_csv(ref, index=False)
+    rows = [{"TotalCharges": i, "prediction": 0, "churn_probability": .15}
+            for i in [None, *range(49)]]
+    logs.write_text("\n".join(map(json.dumps, rows)))
+    feature = run_monitoring(ref, logs, tmp_path / "out")["drift"]["TotalCharges"]
+    assert feature["valid_count"] == 49
+    assert feature["status"] == "insufficient_data"
+    assert feature["psi"] is None

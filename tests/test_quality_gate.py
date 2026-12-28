@@ -65,3 +65,16 @@ def test_quality_gate_fails_on_low_roc_auc(tmp_path):
         run_quality_gate(metrics_path)
 
     assert error.value.code == 1
+
+@pytest.mark.parametrize("key", ["f1", "roc_auc"])
+@pytest.mark.parametrize("bad", [None, True, "NaN", float("nan"), float("inf"), -float("inf"), -0.1, 1.1])
+def test_invalid_metric_blocks_release(tmp_path, key, bad):
+    path = tmp_path / "metrics.json"
+    metrics = {"f1": .7, "roc_auc": .9}
+    if bad is None:
+        del metrics[key]
+    else:
+        metrics[key] = bad
+    path.write_text(json.dumps({"test_metrics": metrics}))
+    with pytest.raises(ValueError, match=key):
+        run_quality_gate(path)

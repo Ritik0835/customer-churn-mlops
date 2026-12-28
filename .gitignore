@@ -7,3 +7,4 @@ logs/*
 # Local MLflow tracking data
 mlflow.db
 mlruns/
+models/metadata.json

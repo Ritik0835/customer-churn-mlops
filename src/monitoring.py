@@ -18,18 +18,21 @@ def calculate_psi(
 ) -> float:
     """Calculate Population Stability Index for numeric data."""
 
-    reference = pd.to_numeric(reference, errors="coerce").dropna()
-    current = pd.to_numeric(current, errors="coerce").dropna()
+    reference = pd.to_numeric(reference, errors="coerce").replace([np.inf, -np.inf], np.nan).dropna()
+    current = pd.to_numeric(current, errors="coerce").replace([np.inf, -np.inf], np.nan).dropna()
 
     if reference.empty or current.empty:
-        return 0.0
+        raise ValueError("PSI requires valid values and a nonconstant reference.")
 
     quantiles = reference.quantile(
         [i / bins for i in range(bins + 1)]
     ).unique()
 
     if len(quantiles) < 2:
-        return 0.0
+        raise ValueError("PSI requires valid values and a nonconstant reference.")
+
+    if len(quantiles) == 2:
+        quantiles = np.insert(quantiles.astype(float), 1, np.mean(quantiles))
 
     # Open-ended first and last bins so current values outside the reference
     # range are counted instead of silently dropped (the strongest drift signal).
@@ -225,33 +228,45 @@ def run_monitoring(
 
     drift_results = {}
 
-    for feature in monitored_numeric_features:
-        if feature not in current.columns:
+    for feature in monitored_numeric_features + monitored_categorical_features:
+        result = {"psi": None, "status": "data_quality_alert"}
+        drift_results[feature] = result
+        if feature not in current or feature not in reference:
+            result["reason"] = "missing_column"
             continue
 
-        psi = calculate_psi(
-            reference[feature],
-            current[feature],
+        raw = current[feature]
+        values = raw.replace(r"^\s*$", np.nan, regex=True)
+        numeric = feature in monitored_numeric_features
+        if numeric:
+            valid = pd.to_numeric(values, errors="coerce").replace([np.inf, -np.inf], np.nan)
+        else:
+            valid = values
+
+        result.update(
+            missing_rate=float(values.isna().mean()),
+            invalid_rate=float((values.notna() & valid.isna()).mean()),
+            valid_count=int(valid.count()),
+            constant=bool(valid.nunique() == 1),
         )
-
-        drift_results[feature] = {
-            "psi": round(psi, 4),
-            "status": classify_drift(psi),
-        }
-
-    for feature in monitored_categorical_features:
-        if feature not in current.columns:
+        if result["invalid_rate"] or result["missing_rate"] >= 0.10:
+            result["reason"] = "invalid_or_missing_values"
             continue
-
-        psi = calculate_categorical_drift(
-            reference[feature],
-            current[feature],
-        )
-
-        drift_results[feature] = {
-            "psi": round(psi, 4),
-            "status": classify_drift(psi),
-        }
+        if valid.count() < MIN_MONITORING_ROWS:
+            result.update(status="insufficient_data", reason="too_few_valid_values")
+            continue
+        if reference[feature].dropna().empty:
+            result["reason"] = "empty_reference"
+            continue
+        if numeric:
+            try:
+                psi = calculate_psi(reference[feature], valid)
+            except ValueError:
+                result["reason"] = "unusable_reference"
+                continue
+        else:
+            psi = calculate_categorical_drift(reference[feature], valid)
+        result.update(psi=round(psi, 4), status=classify_drift(psi))
 
     prediction_rate = float(
         current["prediction"].mean()
@@ -299,7 +314,7 @@ def run_monitoring(
     for feature, result in drift_results.items():
         print(
             f"{feature}: "
-            f"PSI={result['psi']:.4f} "
+            f"PSI={result['psi']} "
             f"status={result['status']}"
         )
 
