@@ -18,7 +18,7 @@ The project focuses on practical **ML Engineering / MLOps**, rather than only mo
 | 🐳 Docker Hub | https://hub.docker.com/r/captainlevi441/customer-churn-api |
 | 💻 GitHub | https://github.com/Ritik0835/customer-churn-mlops |
 
-> **Production note:** the Render service consumes the Docker Hub `latest` image. Publishing a new image does not by itself guarantee an automatic Render redeployment, so production redeployment must be triggered when a new image is intended to go live.
+> [Local load test and performance targets](docs/load-testing.md) · [Automated deployment setup](#render-setup)
 
 ---
 
@@ -539,7 +539,7 @@ Checkout
    ↓
 Python 3.13
    ↓
-Install dependencies
+Install hash-locked dependencies
    ↓
 Run model-independent tests
    ↓
@@ -562,17 +562,26 @@ Test authenticated /predict
 Docker Hub login (main only)
    ↓
 Tag and push the tested Docker image (main only)
+   ↓
+Deploy by digest when configured and verify revision + model hash
 ```
 
 The Docker Hub credentials are supplied through GitHub Actions configuration rather than being stored in source code.
 
-Current pipeline status: **passing**.
+The workflow badge links to the latest CI results.
 
 ---
 
 ## ☁️ Production Deployment
 
 The production API is deployed on Render using the Docker image published to Docker Hub.
+
+### Render setup
+
+1. Use the image-backed Render service configured for `docker.io/captainlevi441/customer-churn-api:latest`. Check that the health URL in `scripts/deploy.py` matches the service.
+2. In Render settings copy the Deploy Hook into a GitHub Actions repository secret named `RENDER_DEPLOY_HOOK_URL`. Never put the URL in a commit or log.
+3. Merge a tested pull request. Pushes to main publish the tested image and use the hook to request that exact image digest. Pull requests never deploy. If the secret is absent, the workflow warns and skips deployment.
+4. The job polls `/health` until both `revision` and `model_version` match the build. A timeout fails the workflow. Inspect Render events before retrying. To roll back, redeploy a known working digest in Render and verify both fields.
 
 Production configuration includes:
 
@@ -683,8 +692,13 @@ source .venv/bin/activate
 ### 3. Install dependencies
 
 ```bash
-pip install -r requirements-dev.txt
+python -m pip install --require-hashes -r requirements-dev.lock
+python -m pip check
 ```
+
+Use a fresh Linux x86-64 Python 3.13 environment. The Dockerfile uses `requirements.lock` and pins the base image by digest. Development includes training and tests. Locust has a separate lockfile.
+
+To update dependencies, edit the input requirements, then use uv 0.13.15 with Python 3.13 installed. Run `sh scripts/lock.sh` to refresh or `sh scripts/lock.sh --upgrade` to resolve newer versions within the constraints. Review all three lockfiles, retrain and rerun CI. Review base-image digest updates separately when upgrading Python or applying security patches.
 
 Optional, to run the notebooks:
 
@@ -768,7 +782,7 @@ This project is intentionally portfolio-scale. Important limitations include:
 3. **Ephemeral production filesystem** — local prediction JSONL logs are not durable on Render.
 4. **Performance monitoring requires labels** — precision, recall, F1, and ROC-AUC monitoring requires actual production churn outcomes.
 5. **Local MLflow tracking** — the current MLflow setup is suitable for development/portfolio use rather than a highly available shared tracking server.
-6. **Image-based deployment** — Docker Hub publishing is automated by GitHub Actions, while the current Render image deployment may require a manual redeploy after a new `latest` image is published.
+6. **Deployment configuration** — automatic Render deployment requires the repository hook secret. Rollback is manual.
 
 ---
 
@@ -784,7 +798,6 @@ Possible production extensions include:
 - Model approval and rollback workflows
 - Distributed rate limiting using Redis or an equivalent service
 - Structured centralized logging
-- Automated Render deployment integration
 
 These are future improvements, not currently implemented features.
 

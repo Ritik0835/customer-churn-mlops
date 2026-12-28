@@ -1,6 +1,7 @@
 import hashlib
 import json
 import logging
+import os
 import uuid
 from datetime import datetime, timezone
 from io import BytesIO
@@ -186,6 +187,7 @@ class CustomerData(BaseModel):
 def health():
     return {
         "status": "healthy",
+        "revision": os.getenv("RELEASE_SHA", "local"),
         "model_version": MODEL_VERSION,
     }
 
