@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 
@@ -96,6 +97,15 @@ def validate_dataset(data_path: Path) -> pd.DataFrame:
             f"Dataset is unexpectedly small: {len(df)} rows"
         )
 
+    ids = df["customerID"].astype("string").str.strip()
+    if ids.isna().any() or ids.eq("").any() or ids.duplicated().any():
+        raise ValueError("customerID must be present and unique.")
+    if df["Churn"].isna().any():
+        raise ValueError("Missing Churn label.")
+    if df.drop(columns=["TotalCharges"]).isna().any().any():
+        raise ValueError("Missing required feature.")
+
+    blank = df["TotalCharges"].fillna("").astype(str).str.strip().eq("")
     # Convert TotalCharges because the raw Telco dataset stores it as text.
     df["TotalCharges"] = pd.to_numeric(
         df["TotalCharges"],
@@ -112,6 +122,9 @@ def validate_dataset(data_path: Path) -> pd.DataFrame:
             f"{totalcharges_missing}"
         )
 
+    if (df["TotalCharges"].isna() & (~blank | df["tenure"].ne(0))).any():
+        raise ValueError("Only new customers may have blank TotalCharges.")
+
     # Validate categorical values.
     for column, allowed_values in CATEGORICAL_VALUES.items():
         observed_values = set(df[column].dropna().unique())
@@ -125,7 +138,12 @@ def validate_dataset(data_path: Path) -> pd.DataFrame:
 
     # Validate numeric ranges.
     for column, (minimum, maximum) in NUMERIC_RANGES.items():
-        values = df[column]
+        values = pd.to_numeric(df[column], errors="raise")
+        if not np.isfinite(values.dropna()).all():
+            raise ValueError(f"Non-finite values in {column}")
+        if column in ("tenure", "SeniorCitizen") and (values % 1 != 0).any():
+            raise ValueError(f"Expected integers in {column}")
+        df[column] = values
 
         if minimum is not None and (values < minimum).any():
             raise ValueError(
@@ -136,6 +154,13 @@ def validate_dataset(data_path: Path) -> pd.DataFrame:
             raise ValueError(
                 f"{column} contains values above {maximum}"
             )
+
+    if (df["PhoneService"].eq("No") != df["MultipleLines"].eq("No phone service")).any():
+        raise ValueError("Inconsistent phone service")
+    for feature, choices in CATEGORICAL_VALUES.items():
+        if "No internet service" in choices:
+            if (df["InternetService"].eq("No") != df[feature].eq("No internet service")).any():
+                raise ValueError(f"Inconsistent internet service for {feature}")
 
     # Target must contain both classes.
     target_values = set(df["Churn"].dropna().unique())

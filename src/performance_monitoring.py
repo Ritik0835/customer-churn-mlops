@@ -40,7 +40,7 @@ def evaluate_performance(
             if line:
                 predictions.append(json.loads(line))
 
-    labels_df = pd.read_csv(labels_path)
+    labels_df = pd.read_csv(labels_path, dtype={"prediction_id": "string"}, keep_default_na=False)
 
     if "churn" not in labels_df.columns:
         raise ValueError("Ground-truth file must contain a 'churn' column.")
@@ -50,8 +50,33 @@ def evaluate_performance(
             "Prediction and ground-truth row counts must match."
         )
 
-    y_pred = [int(item["prediction"]) for item in predictions]
-    y_prob = [float(item["churn_probability"]) for item in predictions]
+    if not predictions:
+        raise ValueError("No predictions to evaluate.")
+
+    scores = pd.DataFrame(predictions)
+    version = None
+    if "model_version" in scores:
+        versions = scores["model_version"]
+        if versions.isna().any() or versions.nunique() != 1:
+            raise ValueError("Evaluate a single model_version at a time.")
+        version = versions.iloc[0]
+
+    for frame in (scores, labels_df):
+        if "prediction_id" not in frame:
+            raise ValueError("Both inputs require prediction_id.")
+        ids = frame["prediction_id"]
+        valid = ids.map(lambda x: isinstance(x, str) and bool(x.strip()))
+        if not valid.all() or ids.duplicated().any():
+            raise ValueError("Each prediction_id must be nonempty and unique.")
+
+    # Align by identity even when labels arrive out of order.
+    scores = scores.set_index("prediction_id")
+    labels_df = labels_df.set_index("prediction_id")
+    if not scores.index.difference(labels_df.index).empty:
+        raise ValueError("Unmatched prediction_id values.")
+    labels_df = labels_df.loc[scores.index]
+    y_pred = scores["prediction"].tolist()
+    y_prob = scores["churn_probability"].tolist()
 
     y_true = (
         labels_df["churn"]
@@ -63,6 +88,8 @@ def evaluate_performance(
     if y_true.isna().any():
         raise ValueError("Ground-truth churn values must be exactly Yes or No.")
 
+    if y_true.nunique() < 2:
+        raise ValueError("ROC-AUC requires both churn classes.")
     y_true = y_true.astype(int).tolist()
 
     metrics = {
@@ -84,6 +111,7 @@ def evaluate_performance(
     return {
         "status": "completed",
         "rows_evaluated": len(y_true),
+        "model_version": version,
         "metrics": metrics,
     }
 
@@ -102,7 +130,7 @@ def compare_to_baseline(
     for metric in monitored_metrics:
         baseline = float(baseline_metrics[metric])
         current = float(current_metrics[metric])
-        drop = baseline - current
+        drop = round(baseline - current, 12)
 
         degradation[metric] = {
             "baseline": round(baseline, 4),
@@ -142,6 +170,8 @@ def run_performance_monitoring(
     with open(baseline_path, encoding="utf-8") as file:
         training_metrics = json.load(file)
 
+    if training_metrics.get("model_version") != performance["model_version"]:
+        raise ValueError("Prediction and baseline model_version must match.")
     baseline = training_metrics["test_metrics"]
 
     comparison = compare_to_baseline(

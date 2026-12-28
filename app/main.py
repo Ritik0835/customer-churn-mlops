@@ -1,16 +1,18 @@
+import hashlib
 import json
 import logging
 import uuid
 from datetime import datetime, timezone
+from io import BytesIO
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Literal
 
 import joblib
 import pandas as pd
 from fastapi import Depends, FastAPI, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
-from app.config import MODEL_VERSION
 from app.security import check_rate_limit, verify_api_key
 
 
@@ -24,7 +26,23 @@ MODEL_PATH = ROOT_DIR / "models" / "churn_pipeline.joblib"
 LOG_DIR = ROOT_DIR / "logs"
 PREDICTION_LOG_PATH = LOG_DIR / "predictions.jsonl"
 
-LOG_DIR.mkdir(exist_ok=True)
+
+class PredictionLogHandler(RotatingFileHandler):
+    def handleError(self, record):
+        # Avoid writing the entire customer record to stderr on disk errors.
+        logging.getLogger(__name__).error("Prediction log write failed", exc_info=True)
+
+
+# Delay file creation until the first prediction so a read-only log
+# directory cannot prevent startup.
+prediction_writer = PredictionLogHandler(
+    PREDICTION_LOG_PATH, maxBytes=10 * 1024 * 1024, backupCount=3,
+    encoding="utf-8", delay=True,
+)
+prediction_logger = logging.getLogger("churn.predictions")
+prediction_logger.setLevel(logging.INFO)
+prediction_logger.propagate = False
+prediction_logger.addHandler(prediction_writer)
 
 
 # --------------------------------------------------
@@ -43,7 +61,12 @@ logger = logging.getLogger(__name__)
 # Load model
 # --------------------------------------------------
 
-model = joblib.load(MODEL_PATH)
+def load_model(path: Path):
+    payload = path.read_bytes()
+    return joblib.load(BytesIO(payload)), hashlib.sha256(payload).hexdigest()
+
+
+model, MODEL_VERSION = load_model(MODEL_PATH)
 
 
 # --------------------------------------------------
@@ -82,7 +105,7 @@ class CustomerData(BaseModel):
     Partner: Literal["Yes", "No"]
     Dependents: Literal["Yes", "No"]
     # Months with the company. Bounds reject impossible values.
-    tenure: int = Field(ge=0, le=120)
+    tenure: int = Field(ge=0, le=72)
     PhoneService: Literal["Yes", "No"]
     MultipleLines: Literal[
         "Yes",
@@ -142,6 +165,18 @@ class CustomerData(BaseModel):
         default=None, ge=0, le=1_000_000, allow_inf_nan=False
     )
 
+    @model_validator(mode="after")
+    def check_services(self):
+        if self.tenure and self.TotalCharges is None:
+            raise ValueError("TotalCharges is required when tenure is positive")
+        if (self.PhoneService == "No") != (self.MultipleLines == "No phone service"):
+            raise ValueError("Inconsistent phone service")
+        for service in (self.OnlineSecurity, self.OnlineBackup, self.DeviceProtection,
+                        self.TechSupport, self.StreamingTV, self.StreamingMovies):
+            if (self.InternetService == "No") != (service == "No internet service"):
+                raise ValueError("Inconsistent internet service")
+        return self
+
 
 # --------------------------------------------------
 # Health endpoint
@@ -194,6 +229,7 @@ def predict(
     request_id = request.state.request_id
 
     result = {
+        "prediction_id": str(uuid.uuid4()),
         "prediction": int(prediction),
         "churn_probability": round(float(probability), 4),
         "model_version": MODEL_VERSION,
@@ -201,6 +237,7 @@ def predict(
     }
 
     log_entry = {
+        "prediction_id": result["prediction_id"],
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "request_id": request_id,
         "model_version": MODEL_VERSION,
@@ -214,8 +251,11 @@ def predict(
         "PaymentMethod": customer.PaymentMethod,
     }
 
-    with open(PREDICTION_LOG_PATH, "a", encoding="utf-8") as log_file:
-        log_file.write(json.dumps(log_entry) + "\n")
+    try:
+        LOG_DIR.mkdir(exist_ok=True)
+        prediction_logger.info(json.dumps(log_entry))
+    except OSError:
+        logger.exception("Prediction logging failed for %s", result["prediction_id"])
 
     logger.info(
         "Prediction completed request_id=%s model_version=%s prediction=%s",

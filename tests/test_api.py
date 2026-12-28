@@ -1,3 +1,5 @@
+import hashlib
+import json
 import os
 
 import pytest
@@ -8,7 +10,7 @@ os.environ["RATE_LIMIT_WINDOW_SECONDS"] = "60"
 
 from fastapi.testclient import TestClient
 
-from app.main import app
+from app.main import MODEL_PATH, app
 from app.security import reset_rate_limit_store
 
 
@@ -43,6 +45,19 @@ AUTH_HEADERS = {
 }
 
 
+@pytest.fixture(autouse=True)
+def isolated_logs(tmp_path, monkeypatch):
+    from app.main import prediction_writer
+
+    path = tmp_path / "predictions.jsonl"
+    prediction_writer.close()
+    monkeypatch.setattr("app.main.LOG_DIR", tmp_path)
+    monkeypatch.setattr("app.main.PREDICTION_LOG_PATH", path)
+    monkeypatch.setattr(prediction_writer, "baseFilename", str(path))
+    yield
+    prediction_writer.close()
+
+
 def test_health():
     response = client.get("/health")
 
@@ -52,7 +67,7 @@ def test_health():
 
     assert result["status"] == "healthy"
     assert "model_version" in result
-    assert result["model_version"] == "1"
+    assert result["model_version"] == hashlib.sha256(MODEL_PATH.read_bytes()).hexdigest()
 
 
 def test_predict():
@@ -75,7 +90,7 @@ def test_predict():
 
     assert result["prediction"] in [0, 1]
     assert 0 <= result["churn_probability"] <= 1
-    assert result["model_version"] == "1"
+    assert result["model_version"] == hashlib.sha256(MODEL_PATH.read_bytes()).hexdigest()
     assert result["request_id"]
 
 
@@ -264,3 +279,46 @@ def test_predict_accepts_missing_total_charges_for_new_customer(monkeypatch):
 
     assert response.status_code == 200
     assert 0.0 <= response.json()["churn_probability"] <= 1.0
+
+
+@pytest.mark.parametrize("change", [
+    {"tenure": 73}, {"TotalCharges": None}, {"PhoneService": "No"},
+    {"InternetService": "No"},
+])
+def test_inconsistent_payload(monkeypatch, change):
+    _use_limit(monkeypatch)
+    response = client.post("/predict", json={**CUSTOMER, **change}, headers=AUTH_HEADERS)
+    assert response.status_code == 422
+
+
+def test_logging_failure_does_not_block_prediction(monkeypatch, tmp_path):
+    _use_limit(monkeypatch)
+    blocked = tmp_path / "file"
+    blocked.touch()
+    monkeypatch.setattr("app.main.LOG_DIR", blocked)
+    assert client.post("/predict", json=CUSTOMER, headers=AUTH_HEADERS).status_code == 200
+
+
+def test_unique_logged_prediction_ids(monkeypatch):
+    _use_limit(monkeypatch)
+    from app.main import PREDICTION_LOG_PATH
+
+    headers = {**AUTH_HEADERS, "X-Request-ID": "same-request"}
+    ids = [client.post("/predict", json=CUSTOMER, headers=headers).json()["prediction_id"]
+           for _ in range(2)]
+    assert ids[0] != ids[1]
+    rows = PREDICTION_LOG_PATH.read_text().splitlines()[-2:]
+    assert [json.loads(line)["prediction_id"] for line in rows] == ids
+
+
+def test_write_error_is_reported_without_losing_response(monkeypatch, caplog):
+    from app.main import prediction_writer
+
+    def full_disk():
+        raise OSError("disk full")
+
+    _use_limit(monkeypatch)
+    monkeypatch.setattr(prediction_writer, "_open", full_disk)
+    response = client.post("/predict", json=CUSTOMER, headers=AUTH_HEADERS)
+    assert response.status_code == 200
+    assert "Prediction log write failed" in caplog.text

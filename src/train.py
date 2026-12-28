@@ -1,4 +1,8 @@
+import hashlib
 import json
+import os
+import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 
 from validate_data import validate_dataset
@@ -288,7 +292,7 @@ threshold_model.fit(X_train, y_train)
 
 best_threshold = threshold_model.best_threshold_
 
-mlflow.start_run(run_name="final_selected_model")
+final_run = mlflow.start_run(run_name="final_selected_model")
 
 mlflow.log_params(
     {
@@ -384,7 +388,31 @@ print(f"\nModel saved to: {model_path}")
 # Save experiment results
 # --------------------------------------------------
 
+revision = os.getenv("GITHUB_SHA")
+if not revision:
+    try:
+        revision = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT_DIR, text=True, stderr=subprocess.DEVNULL
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        revision = None
+
+metadata = {
+    "model_version": hashlib.sha256(model_path.read_bytes()).hexdigest(),
+    "dataset_sha256": hashlib.sha256(DATA_PATH.read_bytes()).hexdigest(),
+    "git_sha": revision,
+    "trained_at": datetime.now(timezone.utc).isoformat(),
+    "mlflow_run_id": final_run.info.run_id,
+    "model_name": best_model_name,
+    "decision_threshold": float(best_threshold),
+    "test_metrics": test_metrics,
+}
+(MODEL_DIR / "metadata.json").write_text(
+    json.dumps(metadata, indent=2, allow_nan=False), encoding="utf-8"
+)
+
 training_results = {
+    "model_version": metadata["model_version"],
     "best_model": best_model_name,
     "best_cv_roc_auc": round(best_cv_score, 4),
     "best_params": best_params,
